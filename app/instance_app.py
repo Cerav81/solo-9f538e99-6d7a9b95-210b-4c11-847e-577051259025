@@ -1,8 +1,13 @@
 """FastAPI application for one site.
 
-One process per site; the process is fully stateless and all bookkeeping is in
-that site's PostgreSQL, so either instance can be killed and restarted freely
-(``docker compose restart old`` / ``kill -9`` + start again).
+One process per site.  All numbering bookkeeping lives in that site's
+PostgreSQL, so either instance can be killed and restarted freely
+(``docker compose restart old`` / ``kill -9`` + start again).  In addition the
+legacy/control site keeps a small durable *evidence journal* in its own data
+volume (``EVIDENCE_DIR``, see app/evidence.py).  It is independent of the
+PostgreSQL backup and lets the site notice when the database was restored to an
+older point in time and confirmed results are missing; while that holds the
+site pauses issuing and sealing (``/api/status`` reports the gap).
 
 Role selection: ``ROLE=old`` makes this instance the legacy/control site that
 owns the reserved prefix; ``ROLE=new`` makes it the receiving site.  The ``/docs``
@@ -26,7 +31,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
-from . import db, numbering
+from . import db, numbering, protection
+from .evidence import EvidenceStore
 from .ui import render_docs
 from .numbering import Conflict, NumberingError, PeerUnavailable
 
@@ -74,6 +80,7 @@ def create_app(
     peer_url: str | None = None,
     site_name: str | None = None,
     peer_name: str | None = "peer",
+    evidence_dir: str | None = None,
 ) -> FastAPI:
     if role not in ("old", "new"):
         raise ValueError("role must be 'old' or 'new'")
@@ -82,14 +89,60 @@ def create_app(
     eng = engine or db.make_engine()
     peer = peer_url or os.environ.get("PEER_BASE_URL")
 
+    # The legacy/control site keeps a durable evidence journal outside
+    # PostgreSQL so that confirmed results survive a database restore.  The
+    # new site has no such journal (it is append-only and never restores the
+    # legacy database).
+    store = None
+    evidence_problem: str | None = None
+    if control:
+        directory = (
+            evidence_dir
+            or os.environ.get("EVIDENCE_DIR")
+            or protection.resolve_evidence_dir(
+                site=site, database_url=str(eng.url)
+            )
+        )
+        try:
+            store = EvidenceStore(directory)
+        except Exception as exc:  # noqa: BLE001 - fail closed, surface in /api/status
+            evidence_problem = str(exc)
+
+    def reconcile(conn) -> dict | None:
+        if store is None:
+            return None
+        return protection.reconcile(conn, store, site=site)
+
+    def ensure_not_paused(conn, action: str) -> None:
+        if store is None:
+            if evidence_problem is not None:
+                raise protection.EvidenceWriteFailed(
+                    f"evidence journal unavailable ({evidence_problem}); "
+                    f"refusing to {action}"
+                )
+            return
+        protection.require_ok(conn, store, site=site, action=action)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         # Schema bootstrap is done on startup (not at import) so that building
         # the app is side-effect free and works even if PostgreSQL is briefly
         # unavailable; init_schema itself retries for ~45s.
+        #
+        # After the schema is in place the legacy site reconciles its evidence
+        # journal with the database.  The bootstrap adopts committed results
+        # that were never announced (crash between COMMIT and journal append);
+        # reconciliation then decides whether an older backup was restored.
         import anyio
 
         await anyio.to_thread.run_sync(db.init_schema, eng)
+        if store is not None:
+            def _startup() -> None:
+                with db.mutation_tx(eng) as conn:
+                    numbering._lock(conn)
+                    protection.bootstrap(conn, store, site=site)
+
+            await anyio.to_thread.run_sync(_startup)
         yield
         eng.dispose()
 
@@ -191,17 +244,36 @@ def create_app(
 
     @app.post("/api/config", summary="Set the total range and the legacy reserve")
     def set_config(body: ConfigureRange):
-        result = run_mutation(
-            lambda conn: numbering.configure(
-                conn, body.lo, body.hi, body.reserve, site=site
-            )
-        )
+        def apply(conn):
+            if control:
+                # Re-configuring on top of a database that lost confirmed
+                # results would rewrite the very state the evidence journal is
+                # checking; stay paused until a matching backup is restored.
+                ensure_not_paused(conn, "reconfigure the range")
+            return numbering.configure(conn, body.lo, body.hi, body.reserve, site=site)
+
+        result = run_mutation(apply)
         return {"site": site, **result}
 
     @app.get("/api/status", summary="Live counters, next number and hand-over state")
     def get_status():
         with db.read_tx(eng) as conn:
-            return numbering.status(conn, site=site, control=control)
+            body = numbering.status(conn, site=site, control=control)
+            snapshot = reconcile(conn)
+            if control:
+                body["protection"] = snapshot or {
+                    "active": False,
+                    "ok": False,
+                    "issuing_paused": True,
+                    "reasons": ["evidence_unavailable"],
+                    "error": evidence_problem,
+                    "missing_confirmed": [],
+                    "missing_confirmed_count": 0,
+                }
+                # Explicit top-level flag so operators/alerts do not have to
+                # infer the pause from the protection block.
+                body["issuing_paused"] = snapshot is None or not snapshot["ok"]
+            return body
 
     @app.post("/api/releases", status_code=201, summary="Publish a sample release (allocate a serial)")
     def create_release(request: Request, body: CreateRelease):
@@ -212,8 +284,14 @@ def create_app(
             # never allocate two numbers for one request.  A client that
             # retries its own HTTP call should send its own key.
             ref = f"auto:{request.state.request_id}"
-        result = run_mutation(
-            lambda conn: numbering.publish(
+
+        def allocate(conn):
+            if control:
+                # Pausing is checked in the same transaction/lock as the
+                # allocation, so a restored database can never slip a new
+                # serial in between the check and the insert.
+                ensure_not_paused(conn, "issue a new legacy serial")
+            result = numbering.publish(
                 conn,
                 numbering.require_config(conn),
                 site=site,
@@ -221,7 +299,21 @@ def create_app(
                 client_ref=ref,
                 control=control,
             )
-        )
+            return result
+
+        result = run_mutation(allocate)
+        if control:
+            # run_mutation has committed.  The evidence append is deliberately
+            # outside that transaction: it must not be rolled back with it.
+            # Written before the response, so any serial the caller has seen
+            # survives a later database restore.  Idempotent by serial.
+            protection.record_release_evidence(
+                store,
+                serial=result["serial"],
+                site=site,
+                title=body.title,
+                client_ref=ref,
+            )
         return {"site": site, **result}
 
     @app.get("/api/releases", summary="List published records (newest first)")
@@ -234,6 +326,28 @@ def create_app(
         with db.read_tx(eng) as conn:
             row = db.get_release(conn, serial)
             if row is None:
+                if control and store is not None:
+                    # A confirmed serial that the database no longer carries is
+                    # a backup-restore gap, not an unknown number: say so.
+                    snapshot = reconcile(conn)
+                    if snapshot and serial in snapshot["missing_confirmed"]:
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "detail": {
+                                    "code": "pending_restore",
+                                    "message": (
+                                        f"serial {serial} was confirmed but is missing "
+                                        "from the current database; it is awaiting "
+                                        "restore from a backup that contains it. "
+                                        "It must not be re-issued."
+                                    ),
+                                },
+                                "site": site,
+                                "serial": serial,
+                                "status": "pending_restore",
+                            },
+                        )
                 raise HTTPException(status_code=404, detail={"code": "not_found", "message": f"serial {serial} not found"})
             return {"site": site, **row}
 
@@ -242,13 +356,50 @@ def create_app(
         with db.read_tx(eng) as conn:
             return {"site": site, "events": db.list_events(conn, limit=limit)}
 
-    @app.post("/api/seal", summary="[old] Seal the legacy prefix at committed data and free the tail")
-    def seal():
-        result = run_mutation(
-            lambda conn: numbering.seal_legacy(
-                conn, numbering.require_config(conn), site=site, control=control
-            )
+    @app.get(
+        "/api/evidence",
+        summary="[old] Durable evidence journal (independent of the PostgreSQL backup)",
+    )
+    def get_evidence(limit: int = Query(default=500, ge=1, le=10000)):
+        if store is None:
+            return {
+                "site": site,
+                "active": False,
+                "reason": evidence_problem
+                or ("the new/receiving site has no restore-protection journal"),
+            }
+        body = store.summary(limit=limit)
+        with db.read_tx(eng) as conn:
+            snapshot = protection.reconcile(conn, store, site=site)
+        body.update(site=site, protection=snapshot)
+        return body
+
+    def _seal_critical(conn) -> numbering.SealResult:
+        """Seal inside the mutation transaction (pause check under the lock)."""
+        ensure_not_paused(conn, "seal the legacy range")
+        return numbering.seal_legacy(
+            conn, numbering.require_config(conn), site=site, control=control
         )
+
+    def seal_once() -> dict:
+        """Seal and journal the result before it is announced anywhere.
+
+        The journal append happens *after* the database transaction commits and
+        *before* this function returns (so before any HTTP response or peer
+        call).  A crash in that tiny window leaves a seal that was never
+        announced; the next startup's bootstrap adopts it from the database, so
+        no false "missing seal" is reported and an un-restored database simply
+        resumes.
+        """
+        result = run_mutation(_seal_critical)
+        if control:
+            protection.record_seal_evidence(
+                store,
+                ceiling=result.ceiling,
+                tail=result.tail,
+                site=site,
+                source="seal",
+            )
         return {
             "site": site,
             "sealed": True,
@@ -256,6 +407,10 @@ def create_app(
             "ceiling": result.ceiling,
             "tail": result.tail,
         }
+
+    @app.post("/api/seal", summary="[old] Seal the legacy prefix at committed data and free the tail")
+    def seal():
+        return seal_once()
 
     @app.put("/internal/tail", summary="[internal] New site accepts a handed-over tail (idempotent)")
     def internal_accept_tail(payload: dict = Body(...)):
@@ -304,20 +459,18 @@ def create_app(
                 status_code=409,
                 detail={"code": "wrong_role", "message": "hand-over is driven from the old/legacy site"},
             )
-        seal_result = run_mutation(
-            lambda conn: numbering.seal_legacy(
-                conn, numbering.require_config(conn), site=site, control=control
-            )
-        )
-        tail = seal_result.tail
+        seal_result = seal_once()
+        tail = seal_result["tail"]
+        ceiling = seal_result["ceiling"]
         cfg = None
         with db.read_tx(eng) as conn:
             cfg = numbering.load_config(conn)
         cfg_payload = cfg.as_dict() if cfg else None
         if tail is None:
             # No unused number remains in the prefix, but the peer should
-            # still learn that the legacy site is sealed.
-            notice = {"sealed": True, "ceiling": seal_result.ceiling,
+            # still learn that the legacy site is sealed.  The seal result is
+            # journaled independently of the DB before it is announced.
+            notice = {"sealed": True, "ceiling": ceiling,
                       "tail": None, "config": cfg_payload}
             try:
                 peer_call("PUT", "/internal/sealed", notice)
@@ -326,23 +479,27 @@ def create_app(
                         conn, site=site, control=control
                     )
                 )
+                protection.record_handover_evidence(
+                    store, tail=None, ceiling=ceiling, site=site,
+                    peer=peer_name, source="seal_notice",
+                )
             except PeerUnavailable as exc:
                 raise HTTPException(
                     status_code=503,
                     detail={
                         "code": "handover_pending",
-                        "message": f"legacy range is sealed at {seal_result.ceiling}; "
+                        "message": f"legacy range is sealed at {ceiling}; "
                                    f"there is no tail, but the seal notice was not "
                                    f"delivered yet: {exc}",
                         "sealed": True,
-                        "ceiling": seal_result.ceiling,
+                        "ceiling": ceiling,
                         "tail": None,
                     },
                 )
             return {
                 "site": site,
                 "sealed": True,
-                "ceiling": seal_result.ceiling,
+                "ceiling": ceiling,
                 "tail": None,
                 "delivered": True,
                 "message": "nothing to hand over; every reserved number was used",
@@ -355,13 +512,17 @@ def create_app(
                 status_code=503,
                 detail={
                     "code": "handover_pending",
-                    "message": f"legacy range is sealed at {seal_result.ceiling}; "
+                    "message": f"legacy range is sealed at {ceiling}; "
                                f"tail {tail['lo']}..{tail['hi']} is not delivered yet: {exc}",
                     "sealed": True,
-                    "ceiling": seal_result.ceiling,
+                    "ceiling": ceiling,
                     "tail": tail,
                 },
             )
+        protection.record_handover_evidence(
+            store, tail=tail, ceiling=ceiling, site=site,
+            peer=peer_result.get("site", peer_name), source="handover",
+        )
         ack = {
             "lo": tail["lo"],
             "hi": tail["hi"],
@@ -372,7 +533,7 @@ def create_app(
         return {
             "site": site,
             "sealed": True,
-            "ceiling": seal_result.ceiling,
+            "ceiling": ceiling,
             "tail": tail,
             "delivered": True,
             "peer": peer_result,
@@ -423,19 +584,15 @@ def create_app(
                 status_code=409,
                 detail={"code": "wrong_role", "message": "only the old site seals"},
             )
-        seal_result = run_mutation(
-            lambda conn: numbering.seal_legacy(
-                conn, numbering.require_config(conn), site=site, control=control
-            )
-        )
+        seal_result = seal_once()
         cfg = None
         with db.read_tx(eng) as conn:
             cfg = numbering.load_config(conn)
         return {
             "site": site,
             "sealed": True,
-            "ceiling": seal_result.ceiling,
-            "tail": seal_result.tail,
+            "ceiling": seal_result["ceiling"],
+            "tail": seal_result["tail"],
             "config": cfg.as_dict() if cfg else None,
         }
 

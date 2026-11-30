@@ -116,6 +116,29 @@ class Ctl:
             self._compose("down", "-v")
             self._compose("up", "-d", "--no-build")
 
+    # -- PostgreSQL backup / restore -------------------------------------
+    def _backup_cmds(self, *args):
+        if self.lab:
+            self._run([sys.executable, "drills/labctl.py", *args])
+        else:
+            raise RuntimeError(
+                "backup/restore drills need --lab; with compose take a pg_dump of "
+                "pg-old, restore it into pg-old, and keep the evidence-old volume"
+            )
+
+    def backup(self, site, name):
+        self._backup_cmds("backup", site, name)
+
+    def backup_all(self, site, name):
+        self._backup_cmds("backup-all", site, name)
+
+    def restore(self, site, name):
+        self._backup_cmds("restore", site, name)
+
+    def restore_with_evidence(self, site, name):
+        self._backup_cmds("restore-with-evidence", site, name)
+
+
 
 def wait_url(http: Http, timeout=90):
     deadline = time.time() + timeout
@@ -139,6 +162,9 @@ class Report:
             self.failures += 1
         print(f"  [{mark}] {label}" + (f"  ({detail})" if detail else ""))
         return ok
+
+    def skip(self, label):
+        print(f"  [SKIP] {label}")
 
 
 def setup_range(old, new, lo, hi, reserve, report):
@@ -291,6 +317,100 @@ def populated_prelude(old, new, ctl, report, lo, hi, reserve):
                    title="Drill 6: hand-over on populated databases")
 
 
+def drill_restore_protection(old, new, ctl, report, lo, hi, reserve):
+    """Restore the old database to an older backup while keeping the evidence
+    journal: confirmed results go missing, the site must pause, refuse new
+    numbers/seal/hand-over, and report the gap.  Restoring a full backup resumes
+    normal rules.  Also replays an interrupted publish and an interrupted seal."""
+    print("\n== Drill 7: old DB restored to an older backup (evidence journal kept)")
+    if not ctl.lab:
+        report.skip("restore drill needs the lab controller (--lab); skipped on compose")
+        return
+    snap = f"drill7-pre-{int(time.time() * 1000)}"
+    # Snapshot before the confirmed work that a *newer* journal will remember.
+    ctl.backup_all("old", snap)
+    for i in range(3):
+        st, b = publish(old, f"r-{i}")
+        report.check(st == 201 and ser(b) == lo + i, f"old confirmed {lo + i}")
+    sealed_ceiling = None
+    st, seal = old.post("/api/seal")
+    sealed_ceiling = seal.get("ceiling")
+    report.check(st == 200 and sealed_ceiling == lo + 2,
+                 f"old sealed at {sealed_ceiling}", json.dumps(seal))
+    st, ev = old.get("/api/evidence")
+    report.check(st == 200 and ev["seal"]["ceiling"] == sealed_ceiling,
+                 "evidence journal holds the seal result")
+
+    # Restore ONLY the database: journal stays newer than the backup.
+    ctl.restore("old", snap)
+    wait_url(old)
+    _, stt = old.get("/api/status")
+    prot = stt.get("protection") or {}
+    report.check(prot.get("ok") is False and stt.get("issuing_paused") is True,
+                 "old paused issuing after older DB restore", json.dumps(prot.get("reasons")))
+    report.check(prot.get("missing_confirmed") == [lo, lo + 1, lo + 2],
+                 f"missing confirmed serials reported: {prot.get('missing_confirmed')}")
+    report.check((prot.get("seal") or {}).get("missing") is True,
+                 "missing seal result reported")
+    st, b = publish(old, "blocked")
+    report.check(st == 409 and b["detail"]["code"] == "restore_pending",
+                 "old refuses to issue while confirmed results are missing")
+    st, b = old.post("/api/handover")
+    report.check(st == 409 and b["detail"]["code"] == "restore_pending",
+                 "old refuses to hand over while paused")
+    st, b = old.get(f"/api/releases/{lo + 2}")
+    report.check(st == 409 and b["detail"]["code"] == "pending_restore",
+                 f"querying confirmed-but-missing serial {lo + 2} says pending_restore")
+    st, b = new.get("/api/status")
+    report.check(st == 200, "new site stays up and unaffected while old is paused")
+    st, b = publish(new, "new-keeps-issuing")
+    report.check(st == 201 and ser(b) >= lo + reserve,
+                 f"new still issues segment-external {ser(b)}")
+
+    # Restore the full, consistent backup (DB + journal from the same moment).
+    ctl.restore_with_evidence("old", snap)
+    wait_url(old)
+    _, stt = old.get("/api/status")
+    report.check(stt["protection"]["ok"] is True and stt["issuing_paused"] is False,
+                 "old resumed after restoring a backup with all confirmed results")
+    st, b = publish(old, "resumed")
+    report.check(st == 201 and ser(b) == lo,
+                 f"old issues by the normal rules after restore ({ser(b)})")
+    st, done = old.post("/api/handover")
+    report.check(st == 200 and done.get("delivered") is True,
+                 "hand-over works again after restore")
+
+
+def drill_interrupted_publish_seal(old, ctl, report, lo, hi, reserve):
+    """Kill the old app in the middle of issuing/sealing (database NOT restored):
+    it must simply resume by the original rules on restart."""
+    print("\n== Drill 8: interrupted publish/seal, database not restored")
+    if not ctl.lab:
+        report.skip("interruption drill needs the lab controller (--lab); skipped on compose")
+        return
+    for i in range(2):
+        st, b = publish(old, f"i-{i}")
+        report.check(st == 201 and ser(b) == lo + i, f"old confirmed {lo + i}")
+    ctl.stop_app("old")     # hard kill between operations
+    ctl.start_app("old")
+    wait_url(old)
+    _, stt = old.get("/api/status")
+    report.check(stt["protection"]["ok"] is True and not stt["issuing_paused"],
+                 "no false pause after an interrupted run with an intact database")
+    st, b = publish(old, "after-interrupt")
+    report.check(st == 201 and ser(b) == lo + 2,
+                 f"old continues at {ser(b)} after restart")
+    ctl.stop_app("old")
+    ctl.start_app("old")
+    wait_url(old)
+    st, seal = old.post("/api/seal")
+    report.check(st == 200 and seal["ceiling"] == lo + 2,
+                 f"seal after interruption uses committed data (ceiling {seal.get('ceiling')})")
+    st, b = publish(old, "sealed")
+    report.check(st == 409 and b["detail"]["code"] == "no_numbers_available",
+                 "old stops issuing after the seal, as before")
+
+
 def verify_unique(old, new, report, lo, hi):
     print("\n== Uniqueness across both databases (on the populated space above)")
     _, o = old.get("/api/releases?limit=500")
@@ -360,6 +480,10 @@ def main():
         ("restart", lambda: drill_restart(old, new, ctl, report, args.lo, args.hi, args.reserve), True),
         ("hand-over on populated databases",
          lambda: populated_prelude(old, new, ctl, report, args.lo, args.hi, args.reserve), True),
+        ("restore protection", lambda: drill_restore_protection(old, new, ctl, report,
+                                                                args.lo, args.hi, args.reserve), True),
+        ("interrupted publish/seal", lambda: drill_interrupted_publish_seal(old, ctl, report,
+                                                                            args.lo, args.hi, args.reserve), True),
         ("uniqueness", lambda: verify_unique(old, new, report, args.lo, args.hi), False),
     ]
 

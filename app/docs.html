@@ -86,8 +86,20 @@
   <section>
     <h2>实发号 / 状态</h2>
     <div id="status" class="kv muted">加载中…</div>
+    <div id="protect" class="hint" style="display:none"></div>
     <button class="ghost" id="refresh">刷新</button>
     <pre id="statusraw" class="muted" style="display:none"></pre>
+  </section>
+
+  <section>
+    <h2>恢复保护（旧站持久凭据）</h2>
+    <p class="hint" style="margin-top:0">
+      已确认的流水号与封段结果另存于应用数据卷的凭据日志，独立于 PostgreSQL 备份。
+      若旧库被还原到较早备份，确认结果缺失时本站暂停发号、封段与交接，
+      需换回包含全部确认结果的备份后重启。
+    </p>
+    <button class="ghost" id="evidence">查看凭据日志</button>
+    <pre id="evout" class="muted">凭据摘要会显示在这里。</pre>
   </section>
 
   <section>
@@ -143,6 +155,19 @@ async function loadStatus() {
       ['封段上限', fmt(s.ceiling)], ['尾号区间', s.tail ? `${s.tail.lo}..${s.tail.hi}` : '—'],
       ['交接完成', s.handover.complete ? '是' : (s.handover.pending ? '待重试' : '未开始')],
     ].map(([k,v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+    const p = s.protection;
+    const box = $('protect');
+    if (p && !p.ok) {
+      const miss = (p.missing_confirmed || []);
+      box.style.display = 'block';
+      box.className = 'hint err';
+      box.textContent = `恢复保护已暂停发号：${(p.reasons || []).join(', ')}；`
+        + `确认后缺失流水号 ${miss.length} 个`
+        + (miss.length ? `（${miss.slice(0,10).join(', ')}${miss.length>10?' …':''}）` : '')
+        + '。请换回包含全部确认结果的备份并重启旧站。';
+    } else {
+      box.style.display = 'none';
+    }
     show($('statusraw'), s, 'muted'); $('statusraw').style.display='none';
     const r = await api('GET','/api/releases?limit=100');
     $('releases').innerHTML = r.releases.length ? r.releases.map(x =>
@@ -174,6 +199,10 @@ $('publish').onclick = async () => {
   catch (e) { show($('pubout'), e.message, 'err'); } };
 
 $('refresh').onclick = async () => { await health(); await loadStatus(); };
+$('evidence').onclick = async () => {
+  try { const e = await api('GET','/api/evidence?limit=1000');
+        show($('evout'), e, e.active ? '' : 'err'); }
+  catch (e) { show($('evout'), e.message, 'err'); } };
 $('seal').onclick = async () => {
   try { show($('hout'), await api('POST','/api/seal'), 'good'); await loadStatus(); }
   catch (e) { show($('hout'), e.message, 'err'); } };

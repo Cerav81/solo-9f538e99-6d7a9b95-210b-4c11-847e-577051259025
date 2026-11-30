@@ -15,6 +15,13 @@ user-space PostgreSQL distribution).  Cluster + process failure modes map
     labctl.py kill  pg-old   -> kill the old site's PostgreSQL
     labctl.py start pg-old   -> restart the old site's PostgreSQL
 
+    labctl.py backup-all old before-work   -> snapshot old DB + evidence journal
+    labctl.py restore    old before-work   -> restore only the DB (older backup);
+                                              the newer journal stays and old
+                                              reports the missing confirmed data
+    labctl.py restore-with-evidence old before-work
+                                          -> restore a matching full backup
+
 ``docker compose`` remains the primary, supported deployment (see
 docker-compose.yml); this script exists so the drills can be executed and
 verified in the sandbox, and is the basis for the recorded drill output.
@@ -43,9 +50,16 @@ SITES = {
     "new": {"app_port": 9102, "pg_port": 9202, "db": "gsns_new"},
 }
 
+BACKUPS = RUN / "backups"
+
+
+def evidence_dir(site):
+    """Durable evidence journal for the legacy site (outside PostgreSQL)."""
+    return RUN / "evidence" / site
+
 
 def _mkdirs():
-    for d in (RUN, LOGS, PGDATA, SOCKDIR):
+    for d in (RUN, LOGS, PGDATA, SOCKDIR, BACKUPS, RUN / "evidence"):
         d.mkdir(parents=True, exist_ok=True)
     SOCKDIR.chmod(0o777)
 
@@ -236,6 +250,7 @@ def start_app(site):
         SITE_NAME=site,
         DATABASE_URL=db_url(site),
         PEER_BASE_URL=f"http://127.0.0.1:{SITES['new' if site == 'old' else 'old']['app_port']}",
+        EVIDENCE_DIR=str(evidence_dir(site)),
     )
     log = open(LOGS / f"app-{site}.log", "ab")
     proc = subprocess.Popen(
@@ -353,7 +368,87 @@ def cmd_reset(_args):
 
     for site in SITES:
         shutil.rmtree(pg_data_dir(site), ignore_errors=True)
+        shutil.rmtree(evidence_dir(site), ignore_errors=True)
     print(json.dumps(status(), indent=2))
+
+
+def backup_path(name: str) -> Path:
+    return BACKUPS / name
+
+
+def backup(site: str, name: str) -> dict:
+    """File-level snapshot of one site's PostgreSQL cluster.
+
+    Stops the site's app and database, copies the data directory, then starts
+    them again.  Like a real PostgreSQL backup it contains only the database --
+    the legacy evidence journal is deliberately *not* part of it.  Use
+    ``backup-all`` to capture the journal alongside (a "full" backup).
+    """
+    snap = backup_path(name)
+    if snap.exists():
+        raise SystemExit(f"backup {name} already exists")
+    stop_app(site)
+    stop_pg(site)
+    import shutil
+
+    shutil.copytree(pg_data_dir(site), snap / "pg")
+    start_pg(site)
+    ensure_db(site)
+    start_app(site)
+    return {"backup": str(snap), "site": site, "kind": "database-only"}
+
+
+def backup_all(site: str, name: str) -> dict:
+    """Snapshot database + evidence journal from the same moment."""
+    snap = backup_path(name)
+    if snap.exists():
+        raise SystemExit(f"backup {name} already exists")
+    stop_app(site)
+    stop_pg(site)
+    import shutil
+
+    shutil.copytree(pg_data_dir(site), snap / "pg")
+    if evidence_dir(site).exists():
+        shutil.copytree(evidence_dir(site), snap / "evidence")
+    start_pg(site)
+    ensure_db(site)
+    start_app(site)
+    return {"backup": str(snap), "site": site, "kind": "full"}
+
+
+def restore(site: str, name: str, *, evidence: bool) -> dict:
+    """Restore the database snapshot; optionally restore its journal too.
+
+    ``evidence=False`` models "restore only the PostgreSQL backup", which is the
+    protection scenario: the newer journal stays and the app reports the
+    confirmed results that the older database lacks.  ``evidence=True`` models
+    restoring a full, consistent backup (database and journal from one moment).
+    """
+    snap = backup_path(name)
+    if not (snap / "pg").exists():
+        raise SystemExit(f"backup {name} not found")
+    import shutil
+
+    stop_app(site)
+    stop_pg(site)
+    shutil.rmtree(pg_data_dir(site), ignore_errors=True)
+    shutil.copytree(snap / "pg", pg_data_dir(site))
+    restored_evidence = False
+    if evidence:
+        if not (snap / "evidence").exists():
+            raise SystemExit(f"backup {name} has no evidence journal")
+        shutil.rmtree(evidence_dir(site), ignore_errors=True)
+        shutil.copytree(snap / "evidence", evidence_dir(site))
+        restored_evidence = True
+    start_pg(site)
+    ensure_db(site)
+    start_app(site)
+    return {
+        "restored": str(snap),
+        "site": site,
+        "database": True,
+        "evidence": restored_evidence,
+    }
 
 
 def main():
@@ -364,6 +459,19 @@ def main():
     for name in ("start", "stop", "kill", "start-pg", "stop-pg", "kill-pg", "restart"):
         p = sub.add_parser(name)
         p.add_argument("site", choices=["old", "new"])
+    p = sub.add_parser("backup", help="snapshot only the site's PostgreSQL (no evidence journal)")
+    p.add_argument("site", choices=["old", "new"])
+    p.add_argument("name")
+    p = sub.add_parser("backup-all", help="snapshot PostgreSQL + evidence journal together")
+    p.add_argument("site", choices=["old", "new"])
+    p.add_argument("name")
+    p = sub.add_parser("restore", help="restore a database backup; keeps the newer evidence journal")
+    p.add_argument("site", choices=["old", "new"])
+    p.add_argument("name")
+    p = sub.add_parser("restore-with-evidence",
+                       help="restore a full backup (database + evidence journal from one moment)")
+    p.add_argument("site", choices=["old", "new"])
+    p.add_argument("name")
     args = ap.parse_args()
 
     if args.cmd == "up":
@@ -396,6 +504,14 @@ def main():
     elif args.cmd == "kill-pg":
         kill_pg(args.site)
         print(json.dumps(status()[args.site], indent=2))
+    elif args.cmd == "backup":
+        print(json.dumps(backup(args.site, args.name), indent=2))
+    elif args.cmd == "backup-all":
+        print(json.dumps(backup_all(args.site, args.name), indent=2))
+    elif args.cmd == "restore":
+        print(json.dumps(restore(args.site, args.name, evidence=False), indent=2))
+    elif args.cmd == "restore-with-evidence":
+        print(json.dumps(restore(args.site, args.name, evidence=True), indent=2))
 
 
 if __name__ == "__main__":

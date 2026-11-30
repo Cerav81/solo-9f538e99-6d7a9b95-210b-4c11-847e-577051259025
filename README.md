@@ -35,21 +35,51 @@
 - **交接**后新库先发尾号（从 `ceiling+1` 起），尾号用完后继续发段外号。
 - 没有可用号时一律拒绝（`409 no_numbers_available`），绝不重号。
 
+### 1.1 备份还原保护（旧站）
+
+旧库的 PostgreSQL 备份可能被还原到**较早**时点。单纯还原数据库与“这些号从没发过”
+无法区分；若就此继续发号，会把值班员已经确认、甚至已交给新站的号再发一次。
+因此旧站把**已确认结果**另行持久化，独立于 PostgreSQL 备份：
+
+| 凭据 | 何时写入 | 作用 |
+| --- | --- | --- |
+| 每个已确认流水号 | 发号事务提交后、HTTP 响应前 | 还原后逐个核对是否缺失 |
+| 封段结果（`ceiling` + 尾号） | 封段事务提交后、任何响应/交接前 | 已告知值班员或交给新站的封段结果永不丢失 |
+| 交接结果（尾号、对端） | 交付/回执后 | 供审计与判断 |
+
+- 凭据日志是应用数据卷上的 append-only JSON Lines（`EVIDENCE_DIR`，
+  compose 为 `evidence-old` 卷），**不随旧库备份一起还原**（除非选择还原匹配的
+  全量备份，见 3.2）。
+- 启动时比对凭据与数据库：若已确认流水号缺失，或封段结果（`sealed` / `ceiling` /
+  `tail`）与凭据不符，判定为“旧库还原到较早备份”。此时：
+  - `/api/status` 增加 `protection` 区块与顶层 `issuing_paused: true`，
+    列出 `missing_confirmed`、`seal.missing` 与原因（`confirmed_serials_missing`
+    / `seal_result_missing` / `evidence_corrupt` / `evidence_conflict`）；
+  - 旧站**暂停发新号、封段、交接、改区间**，一律 `409 restore_pending`；
+  - 查询某个已确认却缺失的流水号返回 `409 pending_restore`（不是 404）；
+  - 新站完全不受影响，照常发已接收的尾号与段外号。
+- 换回包含全部已确认结果的备份并重启旧站后，凭据核对通过，旧站按原规则继续
+  （绝不重发已确认的号）。
+
 ## 2. 实现
 
 ```
 app/
   db.py            SQLAlchemy Core、schema、事务/重试辅助、事件日志
   numbering.py     编号协议（配置 / 发号 / 封段 / 收尾号 / 幂等）
+  evidence.py      旧站持久凭据日志（append-only、fsync、崩溃修复）
+  protection.py    启动核对 / 还原检测 / 暂停判定 / 凭据写入
   instance_app.py  FastAPI 应用工厂 + HTTP 交接 + 中间件
   docs.html        /docs 操作面板（内联 CSS/JS）
   ui.py            /docs 渲染
 drills/
-  labctl.py        无 Docker 环境下的两套 PostgreSQL + 两个 uvicorn 实验台
-  run_drills.py    断联 / 封段 / 重启 演练（可跑 compose 或 lab）
+  labctl.py        无 Docker 环境下的两套 PostgreSQL + 两个 uvicorn 实验台，
+                   含 backup / backup-all / restore / restore-with-evidence
+  run_drills.py    断联 / 封段 / 重启 / 旧库还原 / 进程中断 演练
 tests/
   harness.py       进程内起两套真实 PG + 两个真实 uvicorn
   test_numbering.py 19 个端到端用例
+  test_restore_protection.py 7 个还原保护用例
 docker-compose.yml / Dockerfile / Makefile / requirements*.txt
 ```
 
@@ -93,16 +123,34 @@ handover_pending` 并附带待交付尾号；旧库此时已停发，新库继�
 **「封段后、新库收录前」窗口。** 演练专门覆盖：旧库封段、尾号未到新库、链路
 不通时，新库仍照常发段外号；恢复后补交接，发号顺序与唯一性都不受影响。
 
+**凭据写入顺序（崩溃安全）。** 每次变更的顺序是：
+
+```
+DB 事务 COMMIT  →  凭据日志 append + fsync  →  返回 HTTP 响应
+```
+
+所以值班员看到过的结果一定已在凭据里。若进程在 COMMIT 与 append 之间退出，
+响应尚未发出；下次启动的 `bootstrap` 会把数据库里已提交但凭据中没有的号
+**补记为确认**（`startup-adopt`），因此“数据库未还原、只是中途退出”不会误报缺失，
+重启后仍按原规则发号或重试交接。日志末尾的半行（torn append）在启动时被截断；
+中间行损坏则无法担保凭据完整，旧站选择**暂停**而不是冒险重发。
+凭据目录带跨进程文件锁，且读取会随文件增长自动重载（多副本/多进程安全）。
+
+**暂停检查在事务内。** 旧站的发号、封段、交接、改区间都在同一把
+`pg_advisory_xact_lock` 事务里先做凭据核对再执行，还原后的旧库无法在检查与
+写入之间“挤进”一个新号。
+
 ### 2.2 HTTP 接口
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/healthz` | 存活 + 数据库连通 |
 | GET/POST | `/api/config` | 查看 / 设置总区间与预留前段（两端各设一次） |
-| GET | `/api/status` | 计数、下一个可用号、封段/尾号/交接状态 |
+| GET | `/api/status` | 计数、下一个可用号、封段/尾号/交接状态、`protection` 与 `issuing_paused` |
 | POST | `/api/releases` | 新增样例发布记录并领取流水号（支持幂等键） |
-| GET | `/api/releases`, `/api/releases/{serial}` | 查看已入库记录 |
+| GET | `/api/releases`, `/api/releases/{serial}` | 查看已入库记录；已确认却缺失 → `409 pending_restore` |
 | GET | `/api/events` | 事件日志（配置/发号/封段/交接） |
+| GET | `/api/evidence` | [旧站] 持久凭据摘要与核对结果 |
 | POST | `/api/seal` | 旧库封段（按已入库最高号） |
 | POST | `/api/handover` | 旧库：封段 + 交付尾号 + 记录回执（可重试） |
 | POST | `/api/handover/retry` | 新库：拉取式重试交接 |
@@ -122,8 +170,24 @@ docker compose down          # 保留数据卷；docker compose down -v 清库
 ```
 
 四个服务：`pg-old`、`pg-new`（各自独立数据卷）、`old`、`new`（各自只连自己的
-库，`PEER_BASE_URL` 指向对方）。`restart: unless-stopped` 与 healthcheck 让
-单实例重启/单库重启都可独立进行。
+库，`PEER_BASE_URL` 指向对方）。旧库另有 `evidence-old` 卷挂到
+`EVIDENCE_DIR=/var/lib/gsns/evidence`，用于持久凭据。`restart: unless-stopped`
+与 healthcheck 让单实例重启/单库重启都可独立进行。
+
+**还原旧库（compose）**：保持 `evidence-old` 卷不动，只把数据库还原到较早备份，
+再重启旧站。例如：
+
+```bash
+# 备份（只含数据库）
+docker compose exec -T pg-old pg_dump -U postgres -d gsns_old -Fc > old.dump
+# 需要时还原到较早备份（不碰 evidence-old 卷）
+docker compose exec -T pg-old pg_restore -U postgres -d gsns_old --clean --if-exists < old.dump
+docker compose restart old
+curl -s localhost:8001/api/status | python3 -m json.tool   # 看 protection / issuing_paused
+```
+
+`docker compose down` 保留卷（含 `evidence-old`）；`down -v` 连凭据一起清空，
+仅用于彻底重来。
 
 ### 3.2 无 Docker 实验台
 
@@ -138,16 +202,25 @@ python3 drills/labctl.py kill  new # 等价于 docker compose kill new（硬断�
 python3 drills/labctl.py start new
 python3 drills/labctl.py kill-pg old && python3 drills/labctl.py start-pg old
 python3 drills/labctl.py restart old
+
+# 旧库备份 / 还原（凭据日志在 .lab/evidence/old，默认不随库还原）
+python3 drills/labctl.py backup-all old before-work   # 同一时刻：库+凭据
+python3 drills/labctl.py restore    old before-work   # 只还原库（保护触发）
+python3 drills/labctl.py restore-with-evidence old before-work  # 还原含全部结果的全量备份
 ```
+
+`backup` 只快照 PostgreSQL（模拟生产只备份数据库）；`restore` 只还原数据库、
+保留较新的凭据；`restore-with-evidence` 还原同一时刻的全量备份。
 
 依赖：`pip install -r requirements-dev.txt`（含 `pgserver`、`pytest`）。
 
 ### 3.3 测试与演练
 
 ```bash
-python3 -m pytest                    # 19 个端到端用例，约 45s
-python3 drills/run_drills.py --lab   # 断联/封段/重启演练，54 项检查
-python3 drills/run_drills.py         # 对 docker compose 部署（默认端口 8001/8002）
+python3 -m pytest                    # 26 个端到端用例，约 60s
+python3 drills/run_drills.py --lab   # 断联/封段/重启/还原/中断演练，80 项检查
+python3 drills/run_drills.py         # 对 docker compose 部署（默认端口 8001/8002；
+                                     # 还原/中断两项需 --lab，compose 下跳过）
 ```
 
 `run_drills.py` 每个演练都从空号段开始（`--keep` 可共用号段），最后在**有数据**
@@ -163,21 +236,25 @@ python3 drills/run_drills.py         # 对 docker compose 部署（默认端口 
 
 ```
 $ python3 -m pytest
-19 passed in 43.44s
+26 passed in 62.01s
 ```
 
 覆盖：双端发号、断联双端各自发号、封段口径、封段与并发写交错、
 完整交接、封段后交付失败再重连、封段后未收录窗口、任一端重启后重试、
 重启后尾号续发、号段耗尽拒绝、幂等键、reserve=0、reserve=全长、
 两端区间不一致拒绝交接、无尾号封段通知、段外号与尾号交错不重号、
-事件日志、`/docs` 与 OpenAPI 可访问。
+事件日志、`/docs` 与 OpenAPI 可访问；以及还原保护 7 项：
+较早备份触发暂停并列出缺失号、缺失号查询返回 `pending_restore`、
+新站不受影响、缺封段结果时暂停交接、已交接尾号凭据缺失时暂停、
+全量备份还原后恢复原规则、未还原的中断发号启动补记后照常续发、
+torn 尾行修复、日志中间损坏时 fail-closed。
 
 ### 4.2 演练脚本
 
 ```
 $ python3 drills/run_drills.py --lab
 ...
-54/54 checks passed
+80/80 checks passed
 ```
 
 关键实测输出（来自演练）：
@@ -198,8 +275,32 @@ $ python3 drills/run_drills.py --lab
 | 跨库核对（在已写入数据的号段上） | 旧库 3 行、新库 6 行，各自无重复，交集为空 |
 | 新库重启后 | 从尾号 1000 继续发，不重号 |
 | 跨库核对 | 两库各自无重复、交集为空、总数=去重数、旧库号 ≤ ceiling、全部在区间内 |
+| **旧库还原到较早备份**（保留凭据卷） | `protection.reasons=[confirmed_serials_missing, seal_result_missing]`，`missing_confirmed=[1000,1001,1002]`，`issuing_paused=true`；发号/封段/交接均 `409 restore_pending` |
+| 查询已确认却缺失的号 | `409 pending_restore`（普通未知号仍 404） |
+| 新站行为 | 不受影响，继续发段外号 1050 |
+| 换回含全部结果的全量备份并重启 | `protection.ok=true`，旧站从 1000 按原规则发号，交接恢复 |
+| 发号/封段中途退出、数据库未还原 | 启动补记已提交结果，无假暂停；重启后继续发 1002，封段 `ceiling=1002` |
 
-### 4.3 并发实测（手动）
+### 4.3 真实 pg_dump / pg_restore 还原实测
+
+手工按生产路径（只对旧库做 `pg_dump`，用 `pg_restore --clean` 还原到较早备份，
+保留凭据目录，`labctl.py restart old`）：
+
+```
+pre 1000, pre 1001 → pg_dump early
+post 1002, post 1003 → handover 200
+restore early; restart old
+reasons ['confirmed_serials_missing', 'seal_result_missing']
+missing [1002, 1003]   seal_missing True   paused True
+publish -> 409 restore_pending
+GET /api/releases/1002 -> 409 pending_restore
+seal -> 409 ; new site -> 1005 (照常)
+restore full backup; restart old
+ok True  paused False  sealed True  ceiling 1003
+publish -> 409 no_numbers_available（旧站已封段，符合原规则）
+```
+
+### 4.4 并发实测（手动）
 
 40 并发对同一站点发号 80 次，同时封段：70 个 201、10 个 409，已发号连续
 1..70 无洞、无重复，`ceiling=70`，封段后再发 409。
@@ -208,6 +309,12 @@ $ python3 drills/run_drills.py --lab
 
 - **区间一旦配置不可改**（除非清库）：中途改 `lo/hi/reserve` 会让已发号失效，
   因此只允许相同配置的幂等重放。生产上应把配置视为一次性迁移声明。
+- **凭据卷必须与数据库分开备份/还原**：首次部署时若旧库已有数据且没有历史凭据，
+  启动会把现有已确认行补记为凭据（否则无法担保历史）。此后请单独备份
+  `evidence-old` 卷；只还原数据库时**不要**还原该卷（这正是触发保护的方式）。
+  丢失凭据卷等于回到“无从核对”的状态，需要人工审计。
+- **凭据只覆盖旧站**：新站按设计只增不改，不需要还原保护；若新库也做时点还原，
+  已接收的尾号/段外号同样会丢失，需要另行设计（本工程不含）。
 - **交接依赖旧库可访问**：拉模式重试要求旧库在线；若旧库永久损坏，需要人工
   从备份恢复其 `releases` 后再交接（协议本身不提供跨库共识）。
 - **没有做站点间强一致复制**：这是有意的——两端各自独立发号是需求，跨库唯一

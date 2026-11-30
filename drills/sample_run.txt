@@ -2,11 +2,11 @@
   [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
 
 == Drill 1: both ends publish with the link up
-  [PASS] old issued 1000  ({"site": "old", "serial": 1000, "title": "old-0", "client_ref": "auto:798fe4b87325464fa2f56fa72e1543cc", "idempotent_replay": false})
-  [PASS] old issued 1001  ({"site": "old", "serial": 1001, "title": "old-1", "client_ref": "auto:39746b7b0bbc4d65aba1511ebb27b62c", "idempotent_replay": false})
-  [PASS] old issued 1002  ({"site": "old", "serial": 1002, "title": "old-2", "client_ref": "auto:7d480f3c2bd6475c8f4b87eaa1c5a4b8", "idempotent_replay": false})
-  [PASS] new issued segment-external 1050  ({"site": "new", "serial": 1050, "title": "new-0", "client_ref": "auto:a1dc20a567a24846b7fa5e9f2732d23f", "idempotent_replay": false})
-  [PASS] new issued segment-external 1051  ({"site": "new", "serial": 1051, "title": "new-1", "client_ref": "auto:c8bbeadad4bb4533881f7c46a6f37600", "idempotent_replay": false})
+  [PASS] old issued 1000  ({"site": "old", "serial": 1000, "title": "old-0", "client_ref": "auto:2d414196df594a7bb960ad097889cd0b", "idempotent_replay": false})
+  [PASS] old issued 1001  ({"site": "old", "serial": 1001, "title": "old-1", "client_ref": "auto:11029cdb161d495ab11d54108cb29930", "idempotent_replay": false})
+  [PASS] old issued 1002  ({"site": "old", "serial": 1002, "title": "old-2", "client_ref": "auto:a340dcca91734685966e904adbfdd276", "idempotent_replay": false})
+  [PASS] new issued segment-external 1050  ({"site": "new", "serial": 1050, "title": "new-0", "client_ref": "auto:3a34eae7475f47db93cc89b5f6b111b4", "idempotent_replay": false})
+  [PASS] new issued segment-external 1051  ({"site": "new", "serial": 1051, "title": "new-1", "client_ref": "auto:a2f4d7efc2fd4c6198b502ba6d2f14aa", "idempotent_replay": false})
   [PASS] old: configure range 1000..1099, reserve 50  ({"site": "old", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
   [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
 
@@ -43,7 +43,7 @@
   [PASS] seal delivered as pending while peer down
   [PASS] old retained sealed+pending state across restart
   [PASS] hand-over retried after restart  ({"site": "old", "sealed": true, "ceiling": 999, "tail": {"lo": 1000, "hi": 1049, "ceiling": 999}, "delivered": true, "peer": {"site": "new", "accepted": true, "tail": {"lo": 1000, "hi": 1049, "ceiling": 999}, "already": false}})
-  [PASS] new resumed at tail number 1000 after restart  ({"site": "new", "serial": 1000, "title": "post-restart", "client_ref": "auto:7ab54dfad60140028a997ef4d4f7abfa", "idempotent_replay": false})
+  [PASS] new resumed at tail number 1000 after restart  ({"site": "new", "serial": 1000, "title": "post-restart", "client_ref": "auto:1e5f0444e7014d59b2ccbe89ec98e596", "idempotent_replay": false})
   [PASS] old: configure range 1000..1099, reserve 50  ({"site": "old", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
   [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
 
@@ -57,14 +57,44 @@
   [PASS] new issues the unused tail numbers [1003, 1004]
   [PASS] repeating the hand-over is a no-op
   [PASS] pull-style retry from the new site is a no-op
+  [PASS] old: configure range 1000..1099, reserve 50  ({"site": "old", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
+  [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
+
+== Drill 7: old DB restored to an older backup (evidence journal kept)
+  [PASS] old confirmed 1000
+  [PASS] old confirmed 1001
+  [PASS] old confirmed 1002
+  [PASS] old sealed at 1002  ({"site": "old", "sealed": true, "already": false, "ceiling": 1002, "tail": {"lo": 1003, "hi": 1049, "ceiling": 1002}})
+  [PASS] evidence journal holds the seal result
+  [PASS] old paused issuing after older DB restore  (["confirmed_serials_missing", "seal_result_missing"])
+  [PASS] missing confirmed serials reported: [1000, 1001, 1002]
+  [PASS] missing seal result reported
+  [PASS] old refuses to issue while confirmed results are missing
+  [PASS] old refuses to hand over while paused
+  [PASS] querying confirmed-but-missing serial 1002 says pending_restore
+  [PASS] new site stays up and unaffected while old is paused
+  [PASS] new still issues segment-external 1050
+  [PASS] old resumed after restoring a backup with all confirmed results
+  [PASS] old issues by the normal rules after restore (1000)
+  [PASS] hand-over works again after restore
+  [PASS] old: configure range 1000..1099, reserve 50  ({"site": "old", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
+  [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
+
+== Drill 8: interrupted publish/seal, database not restored
+  [PASS] old confirmed 1000
+  [PASS] old confirmed 1001
+  [PASS] no false pause after an interrupted run with an intact database
+  [PASS] old continues at 1002 after restart
+  [PASS] seal after interruption uses committed data (ceiling 1002)
+  [PASS] old stops issuing after the seal, as before
 
 == Uniqueness across both databases (on the populated space above)
   [PASS] old db has no duplicates (3 rows)
-  [PASS] new db has no duplicates (6 rows)
+  [PASS] new db has no duplicates (0 rows)
   [PASS] no serial exists in both databases  ([])
-  [PASS] total committed 9 equals distinct serials
+  [PASS] total committed 3 equals distinct serials
   [PASS] both databases contain records to compare
   [PASS] every old serial <= sealed ceiling 1002
   [PASS] every serial inside the configured range 1000..1099
 
-54/54 checks passed
+80/80 checks passed

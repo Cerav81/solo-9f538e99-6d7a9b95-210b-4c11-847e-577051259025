@@ -30,18 +30,28 @@ def lab():
 
 @pytest.fixture()
 def sites(lab):
-    """Fresh numbering space on both sites for each test."""
+    """Fresh numbering space on both sites for each test.
+
+    Dropping the schema is equivalent to restoring an *empty* backup, so the
+    legacy site's evidence journal must be cleared as well -- otherwise the
+    restore protection correctly reports the previous test's confirmed
+    serials as missing.  Tests that exercise restore protection deliberately
+    rebuild a journal/witness gap on top of this clean pair.
+    """
+    import shutil
+
+    from sqlalchemy import create_engine, text
+
     for site in (lab.old, lab.new):
         pg = lab.pg_old if site is lab.old else lab.pg_new
-        # Dropping the schema is much faster than recreating the clusters.
-        from sqlalchemy import create_engine, text
-
         e = create_engine(pg.url())
         with e.begin() as c:
             c.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
         e.dispose()
         # Tables are re-created by init_schema on the app start below.
         site.stop()
+        if site.evidence_dir:
+            shutil.rmtree(site.evidence_dir, ignore_errors=True)
         site.start()
         with site.client() as c:
             r = c.post("/api/config", json={"lo": LO, "hi": HI, "reserve": RESERVE})

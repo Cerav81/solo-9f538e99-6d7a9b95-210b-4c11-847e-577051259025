@@ -4,3 +4,4 @@ __pycache__/
 .lab/
 .venv/
 *.log
+.gsns-evidence/

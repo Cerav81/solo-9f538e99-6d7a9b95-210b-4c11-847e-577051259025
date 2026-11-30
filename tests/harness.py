@@ -83,9 +83,29 @@ class EmbeddedPostgres:
     def create_db(self, name: str):
         import subprocess
 
+        psql = self._exe("psql")
+        check = subprocess.run(
+            [psql, "-h", "127.0.0.1", "-p", str(self.port), "-U", "postgres",
+             "-d", "postgres", "-tAc",
+             f"SELECT 1 FROM pg_database WHERE datname='{name}'"],
+            capture_output=True, text=True,
+        )
+        if check.stdout.strip() == "1":
+            return  # e.g. a restored data directory already carries it
+        subprocess.run(
+            [psql, "-h", "127.0.0.1", "-p", str(self.port),
+             "-U", "postgres", "-d", "postgres", "-c", f'CREATE DATABASE "{name}"'],
+            check=True, capture_output=True, text=True,
+        )
+
+    def wipe_db(self, site_name: str = "gsns"):
+        """Drop the application schema (equivalent to restoring an empty backup)."""
+        import subprocess
+
         subprocess.run(
             [self._exe("psql"), "-h", "127.0.0.1", "-p", str(self.port),
-             "-U", "postgres", "-d", "postgres", "-c", f'CREATE DATABASE "{name}"'],
+             "-U", "postgres", "-d", site_name, "-c",
+             "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"],
             check=True, capture_output=True, text=True,
         )
 
@@ -122,11 +142,13 @@ class EmbeddedPostgres:
 class Server:
     """A uvicorn server for one site, restartable on a fixed port."""
 
-    def __init__(self, *, role: str, db_url: str, port: int, peer_url: str):
+    def __init__(self, *, role: str, db_url: str, port: int, peer_url: str,
+                 evidence_dir: str | None = None):
         self.role = role
         self.db_url = db_url
         self.port = port
         self.peer_url = peer_url
+        self.evidence_dir = evidence_dir
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
         self._engine = None
@@ -142,6 +164,7 @@ class Server:
             engine=self._engine,
             peer_url=self.peer_url,
             site_name=self.role,
+            evidence_dir=self.evidence_dir,
         )
         config = uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning")
         self._server = uvicorn.Server(config)
@@ -182,9 +205,11 @@ class Lab:
         old_port = _free_port()
         new_port = _free_port()
         self.old = Server(role="old", db_url=self.pg_old.url(), port=old_port,
-                          peer_url=f"http://127.0.0.1:{new_port}")
+                          peer_url=f"http://127.0.0.1:{new_port}",
+                          evidence_dir=str(self.base / "evidence-old"))
         self.new = Server(role="new", db_url=self.pg_new.url(), port=new_port,
-                          peer_url=f"http://127.0.0.1:{old_port}")
+                          peer_url=f"http://127.0.0.1:{old_port}",
+                          evidence_dir=str(self.base / "evidence-new"))
 
     def start(self):
         self.pg_old.start()

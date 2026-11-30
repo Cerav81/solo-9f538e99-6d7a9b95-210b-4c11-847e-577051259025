@@ -12,6 +12,14 @@
 #
 # The two apps talk to each other over the compose network only (PEER_BASE_URL);
 # each app connects *only* to its own database (DATABASE_URL).
+#
+# Restore protection (old site): confirmed serials and seal/hand-over results
+# are journaled under EVIDENCE_DIR on its own volume (evidence-old), which is
+# NOT part of any PostgreSQL backup.  Restoring pg-old to an older backup keeps
+# that journal; the old app then reports the missing confirmed results in
+# /api/status (issuing_paused) and refuses to issue/seal/hand over until a
+# backup that contains them is restored.  Never roll back evidence-old together
+# with an older database backup unless you also restore a matching database.
 
 name: gsns
 
@@ -54,6 +62,9 @@ services:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@pg-old:5432/gsns_old
       PEER_BASE_URL: http://new:8000
       PORT: "8000"
+      EVIDENCE_DIR: /var/lib/gsns/evidence
+    volumes:
+      - evidence-old:/var/lib/gsns/evidence
     ports:
       - "8001:8000"
     depends_on:
@@ -89,3 +100,4 @@ services:
 volumes:
   pg-old:
   pg-new:
+  evidence-old:   # durable evidence journal; independent of the pg-old backups

@@ -10,6 +10,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
+# Evidence journal mount point (old site).  Declared so the volume directory
+# exists and is writable; docker-compose mounts evidence-old here.
+ENV EVIDENCE_DIR=/var/lib/gsns/evidence
+RUN mkdir -p /var/lib/gsns/evidence
+
 EXPOSE 8000
 
 # One process per container; the numbering correctness is in PostgreSQL, not in
